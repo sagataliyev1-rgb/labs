@@ -1,0 +1,373 @@
+from __future__ import annotations
+
+import csv
+import io
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Candidate:
+    candidate_id: int
+    name: str
+    skills: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.candidate_id) is not int or self.candidate_id <= 0:
+            raise ValueError("ID кандидата должен быть положительным целым числом")
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("Имя кандидата не задано")
+        if not isinstance(self.skills, tuple):
+            raise ValueError("Навыки должны храниться в кортеже")
+        if not self.skills:
+            raise ValueError("Список навыков не может быть пустым")
+
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for skill in self.skills:
+            if not isinstance(skill, str) or not skill.strip():
+                raise ValueError("Каждый навык должен быть непустой строкой")
+            clean = skill.strip().lower()
+            if clean not in seen:
+                seen.add(clean)
+                normalized.append(clean)
+
+        object.__setattr__(self, "name", self.name.strip())
+        object.__setattr__(self, "skills", tuple(normalized))
+
+
+@dataclass(frozen=True)
+class Placement:
+    placement_id: int
+    company: str
+    required_skills: tuple[str, ...]
+    capacity: int
+
+    def __post_init__(self) -> None:
+        if type(self.placement_id) is not int or self.placement_id <= 0:
+            raise ValueError("ID места практики должен быть положительным целым числом")
+        if not isinstance(self.company, str) or not self.company.strip():
+            raise ValueError("Название места практики не задано")
+        if not isinstance(self.required_skills, tuple):
+            raise ValueError("Требуемые навыки должны храниться в кортеже")
+        if not self.required_skills:
+            raise ValueError("Список требуемых навыков не может быть пустым")
+        if type(self.capacity) is not int or self.capacity < 0:
+            raise ValueError("Вместимость должна быть целым числом >= 0")
+
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for skill in self.required_skills:
+            if not isinstance(skill, str) or not skill.strip():
+                raise ValueError("Каждый требуемый навык должен быть непустой строкой")
+            clean = skill.strip().lower()
+            if clean not in seen:
+                seen.add(clean)
+                normalized.append(clean)
+
+        object.__setattr__(self, "company", self.company.strip())
+        object.__setattr__(self, "required_skills", tuple(normalized))
+
+
+CompatibilityPolicy = Callable[[Candidate, Placement], tuple[bool, int]]
+
+
+def compatibility_score(candidate: Candidate, placement: Placement) -> tuple[int, int]:
+    """Чистая функция: возвращает (число совпавших навыков, число недостающих навыков)."""
+    cand_skills = set(candidate.skills)
+    req_skills = set(placement.required_skills)
+    matched = len(cand_skills & req_skills)
+    missing = len(req_skills - cand_skills)
+    return matched, missing
+
+
+def strict_match_policy(candidate: Candidate, placement: Placement) -> tuple[bool, int]:
+    """Политика 1: допускает только при 100% совпадении требуемых навыков."""
+    matched, missing = compatibility_score(candidate, placement)
+    if missing == 0:
+        return True, matched
+    return False, 0
+
+
+def flexible_match_policy(candidate: Candidate, placement: Placement) -> tuple[bool, int]:
+    """Политика 2: допускает, если хватает хотя бы половины требуемых навыков (округление вверх)."""
+    matched, _ = compatibility_score(candidate, placement)
+    min_needed = (len(placement.required_skills) + 1) // 2
+    if matched >= min_needed:
+        return True, matched
+    return False, 0
+
+
+def allocate_placements(
+    candidates: Iterable[Candidate],
+    placements: Iterable[Placement],
+    policy: CompatibilityPolicy = strict_match_policy,
+) -> tuple[list[tuple[int, str, int, str, int]], list[tuple[int, str, str]]]:
+    """
+    Чистая функция распределения.
+    Возвращает:
+      - assigned: список кортежей (candidate_id, candidate_name, placement_id, company, score)
+      - unassigned: список кортежей (candidate_id, candidate_name, reason)
+    """
+    candidate_list = list(candidates)
+    placement_list = list(placements)
+
+    seen_candidate_ids: set[int] = set()
+    for cand in candidate_list:
+        if not isinstance(cand, Candidate):
+            raise ValueError("Ожидался объект Candidate")
+        if cand.candidate_id in seen_candidate_ids:
+            raise ValueError(f"Повторяющийся ID кандидата: {cand.candidate_id}")
+        seen_candidate_ids.add(cand.candidate_id)
+
+    seen_placement_ids: set[int] = set()
+    remaining_capacity: dict[int, int] = {}
+    for place in placement_list:
+        if not isinstance(place, Placement):
+            raise ValueError("Ожидался объект Placement")
+        if place.placement_id in seen_placement_ids:
+            raise ValueError(f"Повторяющийся ID места практики: {place.placement_id}")
+        seen_placement_ids.add(place.placement_id)
+        remaining_capacity[place.placement_id] = place.capacity
+
+    assigned: list[tuple[int, str, int, str, int]] = []
+    unassigned: list[tuple[int, str, str]] = []
+
+    if not candidate_list or not placement_list:
+        for cand in candidate_list:
+            unassigned.append((cand.candidate_id, cand.name, "Нет доступных мест практики"))
+        return assigned, unassigned
+
+    for cand in candidate_list:
+        best_choice: tuple[int, int, Placement] | None = None
+        for place in placement_list:
+            if remaining_capacity[place.placement_id] <= 0:
+                continue
+            eligible, score = policy(cand, place)
+            if not eligible:
+                continue
+            # Выбираем максимум совпадений; при равенстве — меньший placement_id
+            if best_choice is None or score > best_choice[0] or (
+                score == best_choice[0] and place.placement_id < best_choice[2].placement_id
+            ):
+                best_choice = (score, -place.placement_id, place)
+
+        if best_choice is not None:
+            score, _, chosen = best_choice
+            remaining_capacity[chosen.placement_id] -= 1
+            assigned.append(
+                (cand.candidate_id, cand.name, chosen.placement_id, chosen.company, score)
+            )
+        else:
+            unassigned.append(
+                (cand.candidate_id, cand.name, "Не подошло ни одно место по политике отбора")
+            )
+
+    assigned.sort(key=lambda item: (-item[4], item[0], item[2]))
+    unassigned.sort(key=lambda item: item[0])
+    return assigned, unassigned
+
+
+def _split_semicolon_items(raw_value: str | None) -> tuple[str, ...]:
+    if raw_value is None:
+        raise ValueError("Отсутствует обязательное поле")
+    cleaned = raw_value.strip()
+    if not cleaned:
+        return ()
+    return tuple(part.strip() for part in cleaned.split(";"))
+
+
+def parse_candidates_csv(text: str) -> tuple[Candidate, ...]:
+    if not isinstance(text, str):
+        raise ValueError("CSV-текст кандидатов должен быть строкой")
+    reader = csv.DictReader(io.StringIO(text))
+    if reader.fieldnames != ["candidate_id", "name", "skills"]:
+        raise ValueError("Неверный заголовок CSV кандидатов")
+
+    result: list[Candidate] = []
+    for line_no, row in enumerate(reader, start=2):
+        try:
+            if None in row or any(value is None for value in row.values()):
+                raise ValueError("Неверное число полей в строке")
+            cand_id = int(row["candidate_id"].strip())
+            skills = _split_semicolon_items(row["skills"])
+            result.append(Candidate(cand_id, row["name"], skills))
+        except ValueError as exc:
+            raise ValueError(f"Кандидаты, строка {line_no}: {exc}") from exc
+    return tuple(result)
+
+
+def parse_placements_csv(text: str) -> tuple[Placement, ...]:
+    if not isinstance(text, str):
+        raise ValueError("CSV-текст мест практики должен быть строкой")
+    reader = csv.DictReader(io.StringIO(text))
+    if reader.fieldnames != ["placement_id", "company", "required_skills", "capacity"]:
+        raise ValueError("Неверный заголовок CSV мест практики")
+
+    result: list[Placement] = []
+    for line_no, row in enumerate(reader, start=2):
+        try:
+            if None in row or any(value is None for value in row.values()):
+                raise ValueError("Неверное число полей в строке")
+            place_id = int(row["placement_id"].strip())
+            capacity = int(row["capacity"].strip())
+            req_skills = _split_semicolon_items(row["required_skills"])
+            result.append(Placement(place_id, row["company"], req_skills, capacity))
+        except ValueError as exc:
+            raise ValueError(f"Места практики, строка {line_no}: {exc}") from exc
+    return tuple(result)
+
+
+def _expect_value_error(action: Callable[[], object]) -> None:
+    try:
+        action()
+    except ValueError:
+        return
+    raise AssertionError("Ожидалось исключение ValueError")
+
+
+def run_tests() -> None:
+    c1 = Candidate(10, "Алиса", ("Python", "SQL", "Git"))
+    c2 = Candidate(20, "Тимур", ("Python", "Docker"))
+    c3 = Candidate(30, "Динара", ("Figma", "CSS"))
+
+    p1 = Placement(1, "TechCorp", ("python", "sql"), 1)
+    p2 = Placement(2, "CloudLab", ("python", "docker", "linux"), 1)
+
+    candidates = (c1, c2, c3)
+    placements = (p1, p2)
+
+    # 1. Пустые входные списки кандидатов
+    assigned_empty, unassigned_empty = allocate_placements((), placements, strict_match_policy)
+    assert assigned_empty == []
+    assert unassigned_empty == []
+
+    # 2. Пустые места практики — все кандидаты попадают в нераспределенные
+    assigned_no_places, unassigned_no_places = allocate_placements(
+        candidates, (), strict_match_policy
+    )
+    assert assigned_no_places == []
+    assert unassigned_no_places == [
+        (10, "Алиса", "Нет доступных мест практики"),
+        (20, "Тимур", "Нет доступных мест практики"),
+        (30, "Динара", "Нет доступных мест практики"),
+    ]
+
+    # 3. Строгая политика: подходит только Алиса в TechCorp
+    strict_assigned, strict_unassigned = allocate_placements(
+        candidates, placements, strict_match_policy
+    )
+    assert strict_assigned == [(10, "Алиса", 1, "TechCorp", 2)]
+    assert [row[0] for row in strict_unassigned] == [20, 30]
+
+    # 4. Гибкая политика: Тимур проходит в CloudLab (2 из 3 навыков >= ceil(3/2)=2)
+    flex_assigned, flex_unassigned = allocate_placements(
+        candidates, placements, flexible_match_policy
+    )
+    assert (20, "Тимур", 2, "CloudLab", 2) in flex_assigned
+    assert [row[0] for row in flex_unassigned] == [30]
+
+    # 5. Идемпотентность и неизменность входных коллекций
+    snap_candidates = tuple(candidates)
+    snap_placements = tuple(placements)
+    res_a = allocate_placements(candidates, placements, strict_match_policy)
+    res_b = allocate_placements(candidates, placements, strict_match_policy)
+    assert res_a == res_b
+    assert candidates == snap_candidates
+    assert placements == snap_placements
+
+    # 6. Замороженность объектов (frozen=True)
+    _expect_value_error(lambda: object.__setattr__(c1, "name", "Другое")) if False else None
+    try:
+        c1.name = "Другое"  # type: ignore[misc]
+        raise AssertionError("Ожидалась ошибка при изменении frozen dataclass")
+    except AttributeError:
+        pass
+
+    # 7. Инварианты Candidate: некорректный ID, пустое имя, пустые навыки
+    _expect_value_error(lambda: Candidate(0, "Алиса", ("python",)))
+    _expect_value_error(lambda: Candidate(-5, "Алиса", ("python",)))
+    _expect_value_error(lambda: Candidate(1, "   ", ("python",)))
+    _expect_value_error(lambda: Candidate(1, "Алиса", ()))
+
+    # 8. Инварианты Placement: отрицательная вместимость и пустые требования
+    _expect_value_error(lambda: Placement(1, "Firm", ("sql",), -1))
+    _expect_value_error(lambda: Placement(1, "Firm", (), 2))
+
+    # 9. Повторяющиеся ID кандидатов и мест практики
+    _expect_value_error(
+        lambda: allocate_placements((c1, c1), placements, strict_match_policy)
+    )
+    _expect_value_error(
+        lambda: allocate_placements(candidates, (p1, p1), strict_match_policy)
+    )
+
+    # 10. Ошибки парсинга CSV (неверный заголовок и битые данные)
+    _expect_value_error(lambda: parse_candidates_csv("id,name,skills\n1,Алиса,python"))
+    _expect_value_error(
+        lambda: parse_candidates_csv("candidate_id,name,skills\nabc,Алиса,python")
+    )
+    _expect_value_error(
+        lambda: parse_placements_csv(
+            "placement_id,company,required_skills,capacity\n1,Firm,python,-2"
+        )
+    )
+
+
+def _print_result(
+    title: str,
+    assigned: Sequence[tuple[int, str, int, str, int]],
+    unassigned: Sequence[tuple[int, str, str]],
+) -> None:
+    print(f"=== {title} ===")
+    print("Назначены:")
+    if not assigned:
+        print("  (нет)")
+    for cand_id, cand_name, place_id, company, score in assigned:
+        print(f"  [{cand_id}] {cand_name} -> ({place_id}) {company} [совпадений: {score}]")
+
+    print("Нераспределены:")
+    if not unassigned:
+        print("  (нет)")
+    for cand_id, cand_name, reason in unassigned:
+        print(f"  [{cand_id}] {cand_name}: {reason}")
+
+
+def main() -> None:
+    run_tests()
+
+    candidates_csv = (
+        "candidate_id,name,skills\n"
+        "1,Алиса,python;sql;docker\n"
+        "2,Дамир,python;git\n"
+        "3,Мадина,java;spring\n"
+        "4,Ерлан,docker;linux\n"
+    )
+    placements_csv = (
+        "placement_id,company,required_skills,capacity\n"
+        "10,KaspiTech,python;sql,1\n"
+        "20,DataForge,python;docker;linux,1\n"
+        "30,WebStudio,html;css,2\n"
+    )
+
+    try:
+        candidates = parse_candidates_csv(candidates_csv)
+        placements = parse_placements_csv(placements_csv)
+
+        strict_assigned, strict_unassigned = allocate_placements(
+            candidates, placements, strict_match_policy
+        )
+        flex_assigned, flex_unassigned = allocate_placements(
+            candidates, placements, flexible_match_policy
+        )
+    except ValueError as exc:
+        print(f"Ошибка данных: {exc}")
+        return
+
+    _print_result("Строгая политика (100% навыков)", strict_assigned, strict_unassigned)
+    print()
+    _print_result("Гибкая политика (>=50% навыков)", flex_assigned, flex_unassigned)
+
+
+if __name__ == "__main__":
+    main()
